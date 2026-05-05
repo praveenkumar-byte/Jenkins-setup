@@ -1,0 +1,198 @@
+#!/bin/bash
+
+set -e
+
+GRAFANA_URL="http://localhost:6969"
+GRAFANA_ADMIN_USER="admin"
+GRAFANA_ADMIN_PASS="admin"
+
+PROM_CONFIG="/etc/prometheus/prometheus.yml"
+
+echo "Installing dependencies..."
+sudo apt update -y
+sudo apt install -y python3 python3-pip python3-venv curl jq
+
+#############################################
+# 1. SETUP SAMPLE APP
+#############################################
+
+echo "Creating virtual environment..."
+python3 -m venv /home/user/sample-app-venv
+
+echo "Installing Python libraries..."
+/home/user/sample-app-venv/bin/pip install flask prometheus_client
+
+echo "Creating sample app..."
+cat << 'APP_EOF' > /home/user/sample_app.py
+from flask import Flask, Response
+from prometheus_client import Counter, generate_latest, CONTENT_TYPE_LATEST
+import random
+
+app = Flask(__name__)
+
+REQUEST_COUNT = Counter(
+    'http_requests_total',
+    'Total HTTP Requests',
+    ['method', 'endpoint', 'code']
+)
+
+@app.route("/")
+def home():
+    code = random.choice(["200", "200", "200", "500"])
+    REQUEST_COUNT.labels(method="GET", endpoint="/", code=code).inc()
+
+    if code == "500":
+        return "Internal Server Error", 500
+    return "Hello from sample app!", 200
+
+@app.route("/metrics")
+def metrics():
+    return Response(generate_latest(), mimetype=CONTENT_TYPE_LATEST)
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8080)
+APP_EOF
+
+echo "Starting sample app..."
+pkill -f sample_app.py 2>/dev/null || true
+nohup /home/user/sample-app-venv/bin/python /home/user/sample_app.py > /home/user/sample_app.log 2>&1 &
+
+sleep 3
+
+#############################################
+# 2. GENERATE TRAFFIC
+#############################################
+
+echo "Creating traffic generator..."
+cat << 'LOAD_EOF' > /home/user/generate_load.sh
+#!/bin/bash
+while true; do
+  curl -s http://localhost:8080/ > /dev/null
+  sleep 1
+done
+LOAD_EOF
+
+chmod +x /home/user/generate_load.sh
+pkill -f generate_load.sh 2>/dev/null || true
+nohup /home/user/generate_load.sh > /dev/null 2>&1 &
+
+sleep 2
+
+#############################################
+# 3. CONFIGURE PROMETHEUS
+#############################################
+
+echo "Configuring Prometheus to scrape sample-app..."
+
+if ! grep -q 'job_name: "sample-app"' "$PROM_CONFIG" && ! grep -q "job_name: 'sample-app'" "$PROM_CONFIG"; then
+  sudo cp "$PROM_CONFIG" "${PROM_CONFIG}.bak"
+
+  sudo tee -a "$PROM_CONFIG" > /dev/null << 'PROM_EOF'
+
+  - job_name: "sample-app"
+    static_configs:
+      - targets: ["localhost:8080"]
+PROM_EOF
+fi
+
+echo "Restarting Prometheus..."
+sudo systemctl restart prometheus || true
+
+sleep 5
+
+#############################################
+# 4. WAIT FOR GRAFANA
+#############################################
+
+echo "Waiting for Grafana API..."
+for i in {1..30}; do
+  if curl -s -u "$GRAFANA_ADMIN_USER:$GRAFANA_ADMIN_PASS" "$GRAFANA_URL/api/health" | grep -q "ok"; then
+    echo "Grafana is ready."
+    break
+  fi
+  sleep 2
+done
+
+#############################################
+# 5. ADD DATASOURCE
+#############################################
+
+echo "Adding Prometheus data source to Grafana..."
+
+curl -s -u "$GRAFANA_ADMIN_USER:$GRAFANA_ADMIN_PASS" \
+  -H "Content-Type: application/json" \
+  -X POST "$GRAFANA_URL/api/datasources" \
+  -d '{
+    "name": "Prometheus",
+    "type": "prometheus",
+    "url": "http://localhost:9090",
+    "access": "proxy",
+    "isDefault": true
+  }' >/dev/null || true
+
+#############################################
+# 6. CREATE USERS
+#############################################
+
+create_user() {
+  local login="$1"
+  local name="$2"
+  local email="$3"
+  local password="$4"
+
+  echo "Creating user: $login"
+
+  curl -s -u "$GRAFANA_ADMIN_USER:$GRAFANA_ADMIN_PASS" \
+    -H "Content-Type: application/json" \
+    -X POST "$GRAFANA_URL/api/admin/users" \
+    -d "{
+      \"name\": \"$name\",
+      \"email\": \"$email\",
+      \"login\": \"$login\",
+      \"password\": \"$password\"
+    }" >/dev/null || true
+
+  USER_ID=$(curl -s -u "$GRAFANA_ADMIN_USER:$GRAFANA_ADMIN_PASS" \
+    "$GRAFANA_URL/api/users/lookup?loginOrEmail=$login" | jq -r '.id')
+
+  if [ "$USER_ID" != "null" ] && [ -n "$USER_ID" ]; then
+    curl -s -u "$GRAFANA_ADMIN_USER:$GRAFANA_ADMIN_PASS" \
+      -H "Content-Type: application/json" \
+      -X PATCH "$GRAFANA_URL/api/org/users/$USER_ID" \
+      -d '{"role":"Editor"}' >/dev/null || true
+  fi
+}
+
+create_user "sre_user" "SRE User" "sre_user@example.com" "sre@123!"
+create_user "dev_user1" "Dev User 1" "dev_user1@example.com" "dev@123!"
+create_user "dev_user2" "Dev User 2" "dev_user2@example.com" "dev@123!"
+
+#############################################
+# 7. VERIFY
+#############################################
+
+echo ""
+echo "Verifying sample app metrics:"
+curl -s http://localhost:8080/metrics | grep http_requests_total | head -5 || true
+
+echo ""
+echo "Verifying Prometheus query:"
+curl -s "http://localhost:9090/api/v1/query?query=up%7Bjob%3D%22sample-app%22%7D" | jq '.data.result' || true
+
+echo ""
+echo "Setup Complete!"
+echo ""
+echo "Sample app metrics: http://localhost:8080/metrics"
+echo "Prometheus targets: http://localhost:9090/targets"
+echo "Grafana: http://localhost:6969"
+echo ""
+echo "Grafana users:"
+echo "  admin      / admin"
+echo "  sre_user   / sre@123!"
+echo "  dev_user1  / dev@123!"
+echo "  dev_user2  / dev@123!"
+echo ""
+echo "Learners should now create:"
+echo "  Dashboard: Production-Health"
+echo "  Teams: SRE-Team, Dev-Team"
+echo "  Folder: Production-Dashboards"
